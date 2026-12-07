@@ -26,6 +26,8 @@ from port_tug_feats.core.tug_wal_store import (
     TugWalStore,
 )
 from port_tug_feats.tide_welford_stat.service import TideWelfordService
+from port_tug_feats.training_frame_revision.contracts import BackfillSample, BackfillSubmission
+from port_tug_feats.training_frame_revision.service import TrainingFrameRevisionService
 from port_tug_feats.tug_feat_ledger.contracts import LedgerQueryFilter
 from port_tug_feats.tug_feat_ledger.service import TugFeatLedgerService
 from port_tug_feats.tug_feat_vault.contracts import (
@@ -43,6 +45,10 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/tug/schema/upgrade", "description": "Optimistic-locked schema upgrade and downstream cache invalidation"},
     {"method": "POST", "path": "/api/tug/schema/rollback", "description": "Optimistic-locked schema rollback and epoch restoration"},
     {"method": "GET", "path": "/api/tug/ledger", "description": "Query config-hash-bound assembled frame and dropout audit ledger"},
+    {"method": "POST", "path": "/api/tug/training/backfill", "description": "Adjudicate late hydro backfill and revise training frames idempotently"},
+    {"method": "POST", "path": "/api/tug/training/backfill/retract", "description": "Retract a backfill batch and purge revisions that depended on it"},
+    {"method": "GET", "path": "/api/tug/training/frames", "description": "List training frames with adopted backfill lineage"},
+    {"method": "GET", "path": "/api/tug/training/audit", "description": "Audit every backfill batch and its adjudication verdict"},
 ]
 
 
@@ -58,6 +64,7 @@ class PortTugRuntime:
     batch_pack: BerthBatchPackService
     vault: TugFeatVaultService
     ledger: TugFeatLedgerService
+    training_revision: TrainingFrameRevisionService
 
     @classmethod
     def build(
@@ -81,6 +88,11 @@ class PortTugRuntime:
         )
         vault = TugFeatVaultService(store=store)
         ledger = TugFeatLedgerService(store=store)
+        training_revision = TrainingFrameRevisionService(
+            store=store,
+            schema_service=schema_adapt,
+            welford_service=welford,
+        )
         return cls(
             store=store,
             guard=guard,
@@ -90,6 +102,7 @@ class PortTugRuntime:
             batch_pack=batch_pack,
             vault=vault,
             ledger=ledger,
+            training_revision=training_revision,
         )
 
     def handle_assemble_features(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -211,6 +224,81 @@ class PortTugRuntime:
         )
         return report.to_dict()
 
+    def handle_submit_backfill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise InvalidPayloadError("Request payload must be a JSON object.")
+        request_id = str(payload.get("request_id") or "").strip()
+        batch_id = str(payload.get("backfill_batch_id") or "").strip()
+        if not request_id or not batch_id:
+            raise InvalidPayloadError("Fields 'request_id' and 'backfill_batch_id' are required.")
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list) or not raw_samples:
+            raise InvalidPayloadError("Field 'samples' must be a non-empty list.")
+        samples: list[BackfillSample] = []
+        for idx, item in enumerate(raw_samples):
+            if not isinstance(item, dict):
+                raise InvalidPayloadError(f"Backfill sample at index {idx} must be a JSON object.")
+            if "sample_ts" not in item:
+                raise InvalidPayloadError(f"Backfill sample at index {idx} requires 'sample_ts'.")
+            try:
+                samples.append(
+                    BackfillSample(
+                        sample_ts=item["sample_ts"],
+                        vessel_draft_m=float(item["vessel_draft_m"]),
+                        tidal_velocity_kn=float(item["tidal_velocity_kn"]),
+                        draft_clearance_m=float(item["draft_clearance_m"]),
+                        wind_drift_kn=float(item["wind_drift_kn"]),
+                        source=str(item.get("source") or "late_report"),
+                    )
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise InvalidPayloadError(
+                    f"Backfill sample at index {idx} is missing a numeric hydro field."
+                ) from exc
+        result = self.training_revision.submit_backfill(
+            BackfillSubmission(
+                request_id=request_id,
+                backfill_batch_id=batch_id,
+                samples=tuple(samples),
+                submitted_at_utc=(str(payload["submitted_at_utc"]) if payload.get("submitted_at_utc") else None),
+                reason=str(payload.get("reason") or "late_report_backfill"),
+            )
+        )
+        return result.to_dict()
+
+    def handle_retract_backfill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise InvalidPayloadError("Request payload must be a JSON object.")
+        request_id = str(payload.get("request_id") or "").strip()
+        batch_id = str(payload.get("backfill_batch_id") or "").strip()
+        if not request_id or not batch_id:
+            raise InvalidPayloadError("Fields 'request_id' and 'backfill_batch_id' are required.")
+        return self.training_revision.retract_backfill(
+            request_id,
+            batch_id,
+            reason=str(payload.get("reason") or "manual_backfill_retraction"),
+        )
+
+    def handle_query_training_frames(self, query_params: dict[str, list[str]]) -> dict[str, Any]:
+        request_id = query_params.get("request_id", [None])[0]
+        try:
+            limit = int(query_params.get("limit", ["100"])[0])
+        except ValueError as exc:
+            raise InvalidPayloadError("Query parameter 'limit' must be an integer.") from exc
+        if request_id:
+            artifacts = [self.training_revision.training_frame(request_id)]
+        else:
+            artifacts = self.training_revision.list_training_frames(limit=limit)
+        return {"frames": [a.to_dict() for a in artifacts]}
+
+    def handle_query_training_audit(self, query_params: dict[str, list[str]]) -> dict[str, Any]:
+        request_id = query_params.get("request_id", [None])[0]
+        try:
+            limit = int(query_params.get("limit", ["100"])[0])
+        except ValueError as exc:
+            raise InvalidPayloadError("Query parameter 'limit' must be an integer.") from exc
+        return {"backfills": self.training_revision.backfill_audit(request_id=request_id, limit=limit)}
+
 
 def make_request_handler(runtime: PortTugRuntime) -> type[BaseHTTPRequestHandler]:
     """Create BaseHTTPRequestHandler bound to a PortTugRuntime instance."""
@@ -270,6 +358,14 @@ def make_request_handler(runtime: PortTugRuntime) -> type[BaseHTTPRequestHandler
                     params = parse_qs(parsed.query)
                     result = runtime.handle_query_ledger(params)
                     self._send_json(HTTPStatus.OK, result)
+                elif parsed.path == "/api/tug/training/frames":
+                    params = parse_qs(parsed.query)
+                    result = runtime.handle_query_training_frames(params)
+                    self._send_json(HTTPStatus.OK, result)
+                elif parsed.path == "/api/tug/training/audit":
+                    params = parse_qs(parsed.query)
+                    result = runtime.handle_query_training_audit(params)
+                    self._send_json(HTTPStatus.OK, result)
                 else:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
@@ -290,6 +386,12 @@ def make_request_handler(runtime: PortTugRuntime) -> type[BaseHTTPRequestHandler
                     self._send_json(HTTPStatus.OK, result)
                 elif parsed.path == "/api/tug/schema/rollback":
                     result = runtime.handle_rollback_schema(payload)
+                    self._send_json(HTTPStatus.OK, result)
+                elif parsed.path == "/api/tug/training/backfill":
+                    result = runtime.handle_submit_backfill(payload)
+                    self._send_json(HTTPStatus.OK, result)
+                elif parsed.path == "/api/tug/training/backfill/retract":
+                    result = runtime.handle_retract_backfill(payload)
                     self._send_json(HTTPStatus.OK, result)
                 else:
                     self._send_json(

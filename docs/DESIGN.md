@@ -15,6 +15,7 @@
 | `berth_batch_pack` | 批不变特征帧填充打包，透传 `valid_mask`、`fallback_tier` 与 `schema_version` | `BerthBatchPackService.pack_batch` | `src/port_tug_feats/berth_batch_pack/frame_packer.py` | `tests/test_berth_batch_pack.py` |
 | `tug_feat_vault` | SQLite WAL `BEGIN IMMEDIATE` 乐观锁升版/回滚与 `config_hash` 缓存失效广播 | `POST /api/tug/schema/upgrade` / `rollback` | `src/port_tug_feats/tug_feat_vault/schema_vault.py` | `tests/test_tug_feat_vault.py` |
 | `tug_feat_ledger` | 绑定 `config_hash` 的特征帧与降级审计归档、查询缓存失效及原子 JSON 导出 | `GET /api/tug/ledger` | `src/port_tug_feats/tug_feat_ledger/frame_archiver.py` | `tests/test_tug_feat_ledger.py` |
+| `training_frame_revision` | 迟到补报时效裁定、训练帧不可变修订、补报撤回与幂等重试、采用清单审计 | `POST /api/tug/training/backfill` / `retract` / `GET training/frames` / `audit` | `src/port_tug_feats/training_frame_revision/revision_engine.py` | `tests/test_training_frame_revision.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -25,12 +26,18 @@
 | 港外漂移异常帧或全空断流状态 | 盲目放行高置信 OOD 噪声或 `0/0` 异常中断 | 温度缩放校准 + Helmholtz 自由能拒识并三层降级至港区基线 | `src/port_tug_feats/ais_drop_fallback/dropout_mux.py` | `tests/test_ais_drop_fallback.py::TestAisDropFallback::test_ood_helmholtz_rejection_and_empty_pool_fallback` |
 | 单条与混长填充批次推理混排 | 填充假槽位污染批次均值方差导致特征漂移 | 锁定参考统计矩并在每层透传 `valid_mask`，保证批不变性 `< 1e-9` | `src/port_tug_feats/berth_batch_pack/frame_packer.py` | `tests/test_berth_batch_pack.py::TestBerthBatchPack::test_batch_invariance_single_vs_padded_batch` |
 | 并发提交陈旧版本与升版后旧缓存复用 | 覆盖新发布 Schema 或继续读取旧分箱特征 | `BEGIN IMMEDIATE` 校验 `expected_version` 并在 `FeatureEpochBus` 同步失效三模块缓存 | `src/port_tug_feats/tug_feat_vault/schema_vault.py` | `tests/test_end_to_end.py::TestEndToEnd::test_upgrade_rollback_invalidates_downstream_caches` |
+| 迟到补报过早饭前水况或晚于靠泊时刻 | 训练误用不可靠水况或引入未来标签 | 补报提交时按 `request_ts` 时效地平线逐样本裁定，仅采用靠泊前时限内样本 | `src/port_tug_feats/training_frame_revision/revision_engine.py` | `tests/test_training_frame_revision.py::TestTrainingFrameRevision::test_stale_pre_berth_backfill_is_not_adopted` |
+| 补报重试或重复上报导致训练修订重复生效 | 同一批迟到数据多次计入或修订号漂移 | 载荷指纹唯一去重 + 同 id 异载荷拒绝，重试返回原结果且不新增修订 | `src/port_tug_feats/training_frame_revision/revision_engine.py` | `tests/test_training_frame_revision.py::TestTrainingFrameRevision::test_retried_batch_takes_effect_once` |
+| 补报撤回后训练仍读取依赖它的修订 | 已撤回数据的修订残留在训练视图 | 撤回即吊销含该批次的修订并按剩余 adopted 补报重建，无剩余则回落原帧 | `src/port_tug_feats/training_frame_revision/revision_engine.py` | `tests/test_training_frame_revision.py::TestTrainingFrameRevision::test_retraction_purges_dependent_revision_and_rebuilds` |
+| 训练修订污染线上归档原帧 | 排序复盘查不到当时真实下发的帧 | 修订写入独立 `training_frame_revisions` 表，`tug_feature_ledger` 原帧永不被改写 | `src/port_tug_feats/training_frame_revision/revision_engine.py` | `tests/test_end_to_end.py::TestEndToEnd::test_http_training_backfill_revision_and_retraction` |
 
 ## 4. 核心一致性与工程不变式
 - **时间单调与点时间一致性**：对同一 `request_ts`，在输入流中增删或篡改任何 `event_ts > request_ts` 的记录，特征向量与水文统计输出严格不变。
 - **批不变性容限**：相同请求在 `batch=1` 与含任意数量无效填充槽位的 `batch=N` 打包模式下，有效位置特征向量各分量最大绝对误差严格 `< 1e-9`。
 - **分箱权重与概率守恒**：跨代际分箱权重与温度校准 Softmax 概率分布均采用 `Decimal` 量化结合最大余额法保证总和严格等于 `1.000000`。
 - **跨模块状态传播**：`tug_feat_vault` 执行升版或回滚使 `config_hash` 变更时，同步失效 `tug_schema_adapt`、`ais_drop_fallback` 与 `tug_feat_ledger` 缓存并记录新审计纪元。
+- **归档不可变 + 训练可修订**：线上 `tug_feature_ledger` 原帧一经写入不可更改，供排序复盘；离线训练读取 `training_frame_revisions` 中未撤回的最新激活修订，其采用清单写入 `training_backfill_batches` 台账可逐条审计。
+- **补报幂等与撤回单向性**：同一批补报（同 id 或同载荷换 id）仅生效一次；撤回后依赖修订立即失效且不可通过重试复活。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线运行，无任何第三方 Python 包或外部网络服务依赖，支持 `linux/arm64` 与 `linux/amd64` 容器部署。

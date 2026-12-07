@@ -263,6 +263,38 @@ class TugWalStore:
                     ON tug_feature_ledger(config_hash);
                 CREATE INDEX IF NOT EXISTS idx_ledger_request_id
                     ON tug_feature_ledger(request_id);
+                CREATE TABLE IF NOT EXISTS training_backfill_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL,
+                    ledger_id INTEGER NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    submitted_at_utc TEXT NOT NULL,
+                    observations_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    revision_id INTEGER,
+                    created_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_backfill_request_id
+                    ON training_backfill_batches(request_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_backfill_fingerprint
+                    ON training_backfill_batches(request_id, fingerprint);
+                CREATE TABLE IF NOT EXISTS training_frame_revisions (
+                    revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL,
+                    ledger_id INTEGER NOT NULL,
+                    base_frame_json TEXT NOT NULL,
+                    revised_frame_json TEXT NOT NULL,
+                    adopted_backfill_ids_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    superseded_by INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_revision_request_id
+                    ON training_frame_revisions(request_id);
                 """
             )
 

@@ -50,6 +50,7 @@ class PackedFeatureFrame:
     stripped_label_count: int
     helmholtz_energy: float
     calibrated_probs: tuple[str, ...]
+    source_observations: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +71,7 @@ class PackedFeatureFrame:
             "stripped_label_count": self.stripped_label_count,
             "helmholtz_energy": self.helmholtz_energy,
             "calibrated_probs": list(self.calibrated_probs),
+            "source_observations": dict(self.source_observations),
         }
 
 

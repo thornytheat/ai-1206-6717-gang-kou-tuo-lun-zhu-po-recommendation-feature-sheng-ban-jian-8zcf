@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from port_tug_feats.core.tug_wal_store import PortTugError
 from port_tug_feats.server import PortTugRuntime
+from port_tug_feats.training_frame_revision.contracts import BackfillSample, BackfillSubmission
 from port_tug_feats.tug_feat_ledger.contracts import LedgerQueryFilter
 
 
@@ -87,6 +88,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ldg.add_argument("--tier", default=None)
     p_ldg.add_argument("--limit", type=int, default=50)
     p_ldg.add_argument("--export", default=None, help="Optional atomic JSON export path")
+
+    p_bf = sub.add_parser("backfill", help="Adjudicate late hydro backfill and revise training frames")
+    p_bf.add_argument("--request-id", required=True)
+    p_bf.add_argument("--batch-id", required=True)
+    p_bf.add_argument("--samples", required=True, help="Path to JSON array of backfill samples")
+    p_bf.add_argument("--reason", default="cli_backfill")
+
+    p_rb = sub.add_parser("retract-backfill", help="Retract a backfill batch and purge dependent revisions")
+    p_rb.add_argument("--request-id", required=True)
+    p_rb.add_argument("--batch-id", required=True)
+    p_rb.add_argument("--reason", default="cli_retract")
+
+    p_tr = sub.add_parser("training-frames", help="List training frames with adopted backfill lineage")
+    p_tr.add_argument("--request-id", default=None)
+    p_tr.add_argument("--limit", type=int, default=100)
+
+    p_ta = sub.add_parser("training-audit", help="Audit backfill batches and adjudication verdicts")
+    p_ta.add_argument("--request-id", default=None)
+    p_ta.add_argument("--limit", type=int, default=100)
     return parser
 
 
@@ -136,6 +156,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.export:
                 export_res = runtime.ledger.export_json(args.export, query_filter=LedgerQueryFilter(limit=args.limit))
                 result["export"] = export_res.to_dict()
+        elif args.command == "backfill":
+            raw_samples = _load_json(Path(args.samples))
+            if isinstance(raw_samples, dict):
+                raw_samples = raw_samples.get("samples", [])
+            samples = tuple(
+                BackfillSample(
+                    sample_ts=item["sample_ts"],
+                    vessel_draft_m=float(item["vessel_draft_m"]),
+                    tidal_velocity_kn=float(item["tidal_velocity_kn"]),
+                    draft_clearance_m=float(item["draft_clearance_m"]),
+                    wind_drift_kn=float(item["wind_drift_kn"]),
+                    source=str(item.get("source") or "late_report"),
+                )
+                for item in raw_samples
+            )
+            result = runtime.training_revision.submit_backfill(
+                BackfillSubmission(
+                    request_id=args.request_id,
+                    backfill_batch_id=args.batch_id,
+                    samples=samples,
+                    reason=args.reason,
+                )
+            ).to_dict()
+        elif args.command == "retract-backfill":
+            result = runtime.training_revision.retract_backfill(
+                args.request_id,
+                args.batch_id,
+                reason=args.reason,
+            )
+        elif args.command == "training-frames":
+            if args.request_id:
+                artifacts = [runtime.training_revision.training_frame(args.request_id)]
+            else:
+                artifacts = runtime.training_revision.list_training_frames(limit=args.limit)
+            result = {"frames": [a.to_dict() for a in artifacts]}
+        elif args.command == "training-audit":
+            result = {
+                "backfills": runtime.training_revision.backfill_audit(
+                    request_id=args.request_id, limit=args.limit
+                )
+            }
         else:
             parser.print_help()
             return 2

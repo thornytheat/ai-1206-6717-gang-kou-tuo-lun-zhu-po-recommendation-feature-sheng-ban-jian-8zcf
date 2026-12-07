@@ -13,6 +13,7 @@
 - **三层 AIS 断流兜底与 OOD 拒识 (`ais_drop_fallback`)**：按 `realtime_ais -> terminal_rolling_window -> harbor_sector_baseline` 降级路由，结合温度校准 Softmax、Helmholtz 自由能与港区扇区 Z-Score 拦截漂移及越界遥测帧。
 - **批不变特征帧打包 (`berth_batch_pack`)**：严格传递 `valid_mask` 与参考基线，`batch=1` 与动态填充批次的有效位置数值误差 `< 1e-9`。
 - **乐观锁升版与跨模块失效 (`tug_feat_vault` & `tug_feat_ledger`)**：SQLite WAL `BEGIN IMMEDIATE` 校验 `expected_version` 防止陈旧提交覆盖，并通过 `config_hash` 同步失效下游三模块缓存与归档账本。
+- **迟到补报裁定与训练帧修订 (`training_frame_revision`)**：系统按 `request_ts` 与补报样本时间的时效地平线裁定哪些迟到吃水/潮流补报可进入离线训练；被采用的补报形成不可变修订行并记录采用清单，补报撤回后依赖它的修订立即失效并回退到剩余补报（或原始帧），同一批补报重试（同 id 或同载荷换 id）只生效一次；线上归档原帧始终未被改写，可供排序复盘查回。
 
 ## 快速运行
 
@@ -36,3 +37,7 @@ PYTHONPATH=src python3 -m port_tug_feats.server
 - `POST /api/tug/schema/upgrade`：基于乐观锁版本号升级特征 Schema 并触发下游缓存失效
 - `POST /api/tug/schema/rollback`：基于乐观锁版本号回滚特征 Schema 并更新审计哈希
 - `GET /api/tug/ledger`：查询绑定 `config_hash` 的特征帧与断流降级审计账本
+- `POST /api/tug/training/backfill`：提交迟到补报，由系统裁定是否采用并生成训练帧修订
+- `POST /api/tug/training/backfill/retract`：撤回补报批次并使依赖它的训练修订失效
+- `GET /api/tug/training/frames`：查询训练帧（原始归档帧 + 当前采用补报的修订）
+- `GET /api/tug/training/audit`：查询每条补报的裁定结论、样本判定与关联修订号

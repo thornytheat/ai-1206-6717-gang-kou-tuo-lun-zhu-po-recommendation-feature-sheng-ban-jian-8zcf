@@ -14,6 +14,11 @@
     "max_sog_knots": 22.0,
     "max_draft_m": 24.5
   },
+  "training_revision_policy": {
+    "max_sample_age_minutes": 180.0,
+    "min_adopted_samples": 1,
+    "note": "Late samples older than this horizon are treated as pre-berth noise and never revise training frames."
+  },
   "reference_moments": {
     "tidal_velocity_kn": {"mean": 1.85, "variance": 0.92, "count": 480},
     "draft_clearance_m": {"mean": 2.40, "variance": 0.64, "count": 480},

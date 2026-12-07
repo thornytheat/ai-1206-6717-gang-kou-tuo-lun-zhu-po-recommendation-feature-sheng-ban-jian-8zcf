@@ -47,6 +47,85 @@ class TestEndToEnd(unittest.TestCase):
         except HTTPError as err:
             return err.code, json.loads(err.read().decode("utf-8"))
 
+    def test_http_training_backfill_revision_and_retraction(self) -> None:
+        req_doc = json.loads((SAMPLE_DATA_DIR / "tug_berth_requests.json").read_text(encoding="utf-8"))
+        stream_doc = json.loads((SAMPLE_DATA_DIR / "ais_telemetry_stream.json").read_text(encoding="utf-8"))
+        request_id = req_doc["pilotage_requests"][0]["request_id"]
+        status, body = self._http_json(
+            "POST",
+            "/api/tug/features",
+            {"slots": req_doc["pilotage_requests"][:1], "telemetry_frames": stream_doc["telemetry_frames"]},
+        )
+        self.assertEqual(status, 200)
+        original_vector = body["frames"][0]["feature_vector"]  # type: ignore[index]
+
+        s_bad, bad = self._http_json(
+            "POST",
+            "/api/tug/training/backfill",
+            {"request_id": request_id, "backfill_batch_id": "E2E-BF", "samples": []},
+        )
+        self.assertEqual(s_bad, 400)
+        self.assertEqual(bad["error"]["code"], "PTF_INVALID_PAYLOAD")  # type: ignore[index]
+
+        backfill_payload = {
+            "request_id": request_id,
+            "backfill_batch_id": "E2E-BF-TIMELY",
+            "samples": [
+                {
+                    "sample_ts": "2026-12-06T05:58:00Z",
+                    "vessel_draft_m": 16.8,
+                    "tidal_velocity_kn": 2.6,
+                    "draft_clearance_m": 2.3,
+                    "wind_drift_kn": 0.9,
+                }
+            ],
+        }
+        s_bf, bf = self._http_json("POST", "/api/tug/training/backfill", backfill_payload)
+        self.assertEqual(s_bf, 200)
+        self.assertEqual(bf["status"], "adopted")
+        revision_id = bf["revision_id"]
+        self.assertEqual(bf["adopted_backfill_ids"], ["E2E-BF-TIMELY"])
+
+        s_dup, dup = self._http_json("POST", "/api/tug/training/backfill", backfill_payload)
+        self.assertEqual(s_dup, 200)
+        self.assertTrue(dup["duplicate"])
+        self.assertEqual(dup["revision_id"], revision_id)
+
+        s_frames, frames = self._http_json(
+            "GET", f"/api/tug/training/frames?request_id={request_id}"
+        )
+        self.assertEqual(s_frames, 200)
+        artifact = frames["frames"][0]
+        self.assertEqual(artifact["revision_status"], "active")
+        self.assertNotEqual(artifact["training_frame"]["feature_vector"], original_vector)
+
+        s_online, online = self._http_json("GET", "/api/tug/ledger?only_active_epoch=true")
+        self.assertEqual(s_online, 200)
+        self.assertEqual(online["records"][0]["frame"]["feature_vector"], original_vector)
+
+        s_audit, audit = self._http_json(
+            "GET", f"/api/tug/training/audit?request_id={request_id}"
+        )
+        self.assertEqual(s_audit, 200)
+        self.assertEqual(audit["backfills"][0]["backfill_batch_id"], "E2E-BF-TIMELY")
+        self.assertEqual(audit["backfills"][0]["status"], "adopted")
+        self.assertEqual(audit["backfills"][0]["revision_id"], revision_id)
+
+        s_rt, rt = self._http_json(
+            "POST",
+            "/api/tug/training/backfill/retract",
+            {"request_id": request_id, "backfill_batch_id": "E2E-BF-TIMELY", "reason": "e2e_withdraw"},
+        )
+        self.assertEqual(s_rt, 200)
+        self.assertEqual(rt["revoked_revision_ids"], [revision_id])
+
+        s_after, after = self._http_json("GET", f"/api/tug/training/frames?request_id={request_id}")
+        self.assertEqual(s_after, 200)
+        artifact_after = after["frames"][0]
+        self.assertEqual(artifact_after["revision_status"], "original")
+        self.assertEqual(artifact_after["training_frame"]["feature_vector"], original_vector)
+        self.assertEqual(artifact_after["adopted_backfill_ids"], [])
+
     def test_healthz_and_routes_inventory(self) -> None:
         s1, health = self._http_json("GET", "/healthz")
         self.assertEqual(s1, 200)
@@ -65,6 +144,10 @@ class TestEndToEnd(unittest.TestCase):
                 "/api/tug/schema/upgrade",
                 "/api/tug/schema/rollback",
                 "/api/tug/ledger",
+                "/api/tug/training/backfill",
+                "/api/tug/training/backfill/retract",
+                "/api/tug/training/frames",
+                "/api/tug/training/audit",
             },
         )
 

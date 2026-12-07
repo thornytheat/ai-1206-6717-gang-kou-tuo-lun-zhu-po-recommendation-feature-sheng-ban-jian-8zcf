@@ -124,6 +124,16 @@ def _assemble_single_valid_slot(
     )
     adapted = schema_service.transform(obs, target_schema=target_schema)
 
+    source_observations = {
+        "bollard_pull_kn": float(resolved.bollard_pull_kn),
+        "vessel_draft_m": float(resolved.vessel_draft_m),
+        "tidal_velocity_kn": float(resolved.tidal_velocity_kn),
+        "draft_clearance_m": float(resolved.draft_clearance_m),
+        "wind_drift_kn": float(resolved.wind_drift_kn),
+        "tug_power_utilization": float(resolved.tug_power_utilization),
+        "sector_congestion_ratio": float(resolved.sector_congestion_ratio),
+    }
+
     return PackedFeatureFrame(
         request_id=slot.request_id,
         vessel_imo=slot.vessel_imo,
@@ -142,6 +152,7 @@ def _assemble_single_valid_slot(
         stripped_label_count=guard_report.stripped_label_count,
         helmholtz_energy=resolved.helmholtz_energy,
         calibrated_probs=resolved.calibrated_probs,
+        source_observations=source_observations,
     )
 
 

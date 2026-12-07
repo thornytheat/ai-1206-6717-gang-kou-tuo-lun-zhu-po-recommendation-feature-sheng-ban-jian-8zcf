@@ -135,3 +135,28 @@ class TugSchemaAdaptService:
         with self._lock:
             self.active_config_hash()
             return project_v2_to_v1_fallback(v2_values, specs=self._specs)
+
+    def transform_uncached(
+        self,
+        obs: RawTugObservation,
+        *,
+        target_schema: str | None = None,
+    ) -> AdaptedFeatureVector:
+        """Bridge an observation without mutating the online config_hash cache.
+
+        Used for offline training revisions whose observation ids must not evict
+        or alias the hot-path cache keyed by live request ids.
+        """
+        with self._lock:
+            cfg_hash = self.active_config_hash()
+            dst = validate_schema_version(
+                target_schema
+                or (self._bus.current().schema_version if self._bus is not None else "v2")
+            )
+            return bridge_observation(
+                obs,
+                target_schema=dst,
+                specs=self._specs,
+                config_hash=cfg_hash,
+                cache_hit=False,
+            )

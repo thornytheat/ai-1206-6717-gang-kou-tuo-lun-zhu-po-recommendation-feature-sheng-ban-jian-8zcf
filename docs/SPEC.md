@@ -48,10 +48,22 @@
 
 ### 3.1 数据库表结构
 - `schema_epochs`：记录 `epoch_id`、`schema_version`、`config_hash`、`specs_json`、`created_at_utc`、`active_flag`。
-- `tug_feature_ledger`：记录 `ledger_id`、`request_id`、`vessel_imo`、`sector_id`、`schema_version`、`config_hash`、`fallback_tier`、`ood_rejected`、`frame_json`、`created_at_utc`。
+- `tug_feature_ledger`：记录 `ledger_id`、`request_id`、`vessel_imo`、`sector_id`、`schema_version`、`config_hash`、`fallback_tier`、`ood_rejected`、`frame_json`、`created_at_utc`。该表为线上排序复盘的**不可变原帧归档**，训练修订绝不回写。
+- `training_backfill_batches`：记录 `batch_id`、`request_id`、`ledger_id`、`fingerprint`、`submitted_at_utc`、`observations_json`、`status`、`reason`、`details_json`、`revision_id`、`created_at_utc`；`(request_id, fingerprint)` 唯一索引保证同一载荷重试只落一次。
+- `training_frame_revisions`：记录 `revision_id`、`request_id`、`ledger_id`、`base_frame_json`、`revised_frame_json`、`adopted_backfill_ids_json`、`status`、`reason`、`config_hash`、`created_at_utc`、`superseded_by`。
 - 所有写事务采用 `BEGIN IMMEDIATE` 与单调整数 `expected_version` 乐观锁。
 
-### 3.2 标准化错误码表
+### 3.2 迟到补报裁定与训练帧修订规则
+- **时效地平线**：配置 `training_revision_policy.max_sample_age_minutes`（默认 `180`）。对补报样本时间 $t_s$ 与归档 `request_ts` $t_r$：
+  - $t_s > t_r$：判定 `SAMPLE_AFTER_REQUEST_TS`，拒用（防穿越）。
+  - $0 \le t_r - t_s \le$ 时限：判定 `SAMPLE_WITHIN_TIMELINESS_HORIZON`，采用。
+  - $t_r - t_s >$ 时限：判定 `SAMPLE_TOO_STALE_BEFORE_BERTH`，拒用（过早饭前水况不代表靠泊时刻）。
+- **裁定结果**：批次内采用样本数少于 `min_adopted_samples` 时为 `skipped`，不触发修订；否则为 `adopted` 并重建该请求的激活修订。
+- **修订叠加**：每次修订采用该请求当前所有仍为 `adopted` 的补报批次，取其中**样本时间最晚**的一条水情覆盖原帧的吃水/潮流/富余水深/风漂移，再经同一 `Welford` 参考矩与 Schema 桥重算特征向量，记为新的 `revision_id`，旧激活修订置 `superseded` 且保留其 `base_frame`/`revised_frame` 供追溯。
+- **幂等**：以载荷指纹去重（不含 `backfill_batch_id`），重试同 id 或换 id 的同一载荷均返回原结果且不新增修订；同 id 不同载荷报 `PTF_INVALID_PAYLOAD`。
+- **撤回**：将批次置 `retracted`；所有 `adopted_backfill_ids` 含该批次的修订置 `retracted` 并从可训练视图中剔除，随后按剩余 adopted 补报重建（若无剩余则训练视图回落到原帧）。已被撤回的批次幂等重试仍保持 `retracted`，不复活。
+
+### 3.3 标准化错误码表
 | 错误码 | HTTP 状态 | 触发场景 |
 |---|---|---|
 | `PTF_INVALID_PAYLOAD` | `400` | 请求体非合法 JSON、缺少必填字段或数值非有限数（`NaN`/`Inf`） |
